@@ -60,7 +60,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 use tokio::sync::RwLock;
 
-use super::ProxySpec;
+use super::{NetworkManager, ProxySpec};
 
 /// Session data cache type
 pub type SessionDataCaches = HashMap<String, SessionData>;
@@ -114,10 +114,15 @@ impl SessionManagerGeneric<crate::session::innertube::InnertubeClient> {
     /// let manager = SessionManager::new(settings);
     /// ```
     pub fn new(settings: Settings) -> Self {
-        let http_client = Client::builder()
-            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
-            .build()
-            .expect("Failed to create HTTP client");
+        // Build proxy-aware HTTP client using settings-level proxy configuration
+        let mut default_proxy_spec = ProxySpec::new();
+        if let Some(proxy_url) = settings.get_proxy_url() {
+            default_proxy_spec = default_proxy_spec.with_proxy(proxy_url);
+        }
+        let http_client = NetworkManager::new(&default_proxy_spec)
+            .expect("Failed to create proxy-aware HTTP client")
+            .client()
+            .clone();
 
         let innertube_client = crate::session::innertube::InnertubeClient::new(http_client.clone());
 
@@ -152,10 +157,15 @@ where
 {
     /// Creates a new session manager with a custom innertube provider for testing
     pub fn new_with_provider(settings: Settings, provider: P) -> Self {
-        let http_client = Client::builder()
-            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
-            .build()
-            .expect("Failed to create HTTP client");
+        // Build proxy-aware HTTP client using settings-level proxy configuration
+        let mut default_proxy_spec = ProxySpec::new();
+        if let Some(proxy_url) = settings.get_proxy_url() {
+            default_proxy_spec = default_proxy_spec.with_proxy(proxy_url);
+        }
+        let http_client = NetworkManager::new(&default_proxy_spec)
+            .expect("Failed to create proxy-aware HTTP client")
+            .client()
+            .clone();
 
         // Create BotGuard client with configuration
         let snapshot_path = if settings.botguard.disable_snapshot {
@@ -240,7 +250,20 @@ where
         // Initialize BotGuard client before token generation
         self.initialize_botguard().await?;
 
-        let content_binding = self.get_content_binding(request).await?;
+        // Resolve proxy specification first so all HTTP calls use it
+        let proxy_spec = self.create_proxy_spec(request).await?;
+
+        // Build per-request client if request specifies a proxy, otherwise use default
+        let request_client = if request.proxy.is_some()
+            || request.source_address.is_some()
+            || request.disable_tls_verification.unwrap_or(false)
+        {
+            NetworkManager::new(&proxy_spec)?.client().clone()
+        } else {
+            self.http_client.clone()
+        };
+
+        let content_binding = self.get_content_binding(request, &request_client).await?;
 
         // Clean up expired cache entries
         self.cleanup_caches().await;
@@ -255,9 +278,6 @@ where
             );
             return Ok(PotResponse::from_session_data(cached_data));
         }
-
-        // Generate proxy specification
-        let proxy_spec = self.create_proxy_spec(request).await?;
 
         // Create cache key for minter
         let cache_key = self.create_cache_key(&proxy_spec, request)?;
@@ -281,10 +301,19 @@ where
     ///
     /// Corresponds to TypeScript: `generateVisitorData` method (L230-241)
     pub async fn generate_visitor_data(&self) -> Result<String> {
+        self.generate_visitor_data_with_client(&self.http_client)
+            .await
+    }
+
+    /// Generate visitor data using a specific HTTP client (for proxy support)
+    async fn generate_visitor_data_with_client(&self, client: &Client) -> Result<String> {
         tracing::info!("Generating visitor data using Innertube API");
 
-        // Use the injected Innertube provider
-        let visitor_data = self.innertube_provider.generate_visitor_data().await?;
+        // Use the injected Innertube provider with the given client
+        let visitor_data = self
+            .innertube_provider
+            .generate_visitor_data(client)
+            .await?;
 
         if visitor_data.is_empty() {
             return Err(crate::Error::VisitorData {
@@ -369,12 +398,16 @@ where
     // Private helper methods...
 
     /// Get content binding from request or generate visitor data
-    async fn get_content_binding(&self, request: &PotRequest) -> Result<String> {
+    async fn get_content_binding(
+        &self,
+        request: &PotRequest,
+        client: &Client,
+    ) -> Result<String> {
         match &request.content_binding {
             Some(binding) => Ok(binding.clone()),
             None => {
                 tracing::warn!("No content binding provided, generating visitor data...");
-                self.generate_visitor_data().await
+                self.generate_visitor_data_with_client(client).await
             }
         }
     }
@@ -383,17 +416,16 @@ where
     async fn create_proxy_spec(&self, request: &PotRequest) -> Result<ProxySpec> {
         let mut proxy_spec = ProxySpec::new();
 
-        // Set proxy URL from request or environment
+        // Set proxy URL from request, then settings, then environment
         if let Some(proxy) = &request.proxy {
             proxy_spec = proxy_spec.with_proxy(proxy);
-        } else {
-            // Check environment variables like TypeScript does
-            if let Ok(proxy) = std::env::var("HTTPS_PROXY")
-                .or_else(|_| std::env::var("HTTP_PROXY"))
-                .or_else(|_| std::env::var("ALL_PROXY"))
-            {
-                proxy_spec = proxy_spec.with_proxy(proxy);
-            }
+        } else if let Some(proxy) = self.settings.get_proxy_url() {
+            proxy_spec = proxy_spec.with_proxy(proxy);
+        } else if let Ok(proxy) = std::env::var("HTTPS_PROXY")
+            .or_else(|_| std::env::var("HTTP_PROXY"))
+            .or_else(|_| std::env::var("ALL_PROXY"))
+        {
+            proxy_spec = proxy_spec.with_proxy(proxy);
         }
 
         // Set source address
@@ -476,7 +508,7 @@ where
     async fn generate_token_minter(
         &self,
         _request: &PotRequest,
-        _proxy_spec: &ProxySpec,
+        _proxy_spec: &ProxySpec, // Not yet used: rustypipe-botguard has no proxy API
     ) -> Result<TokenMinterEntry> {
         tracing::info!("Generating real token minter with BotGuard integration");
 
@@ -956,12 +988,13 @@ mod tests {
 
         #[async_trait::async_trait]
         impl crate::session::innertube::InnertubeProvider for MockInnertubeProvider {
-            async fn generate_visitor_data(&self) -> Result<String> {
+            async fn generate_visitor_data(&self, _client: &Client) -> Result<String> {
                 Ok("mock_visitor_data_12345".to_string())
             }
 
             async fn get_challenge(
                 &self,
+                _client: &Client,
                 _context: &crate::types::InnertubeContext,
             ) -> crate::Result<crate::types::ChallengeData> {
                 // Mock implementation
@@ -1025,12 +1058,13 @@ mod tests {
 
         #[async_trait::async_trait]
         impl crate::session::innertube::InnertubeProvider for TestVisitorProvider {
-            async fn generate_visitor_data(&self) -> Result<String> {
+            async fn generate_visitor_data(&self, _client: &Client) -> Result<String> {
                 Ok("test_visitor_data_from_mock".to_string())
             }
 
             async fn get_challenge(
                 &self,
+                _client: &Client,
                 _context: &crate::types::InnertubeContext,
             ) -> crate::Result<crate::types::ChallengeData> {
                 Ok(crate::types::ChallengeData {

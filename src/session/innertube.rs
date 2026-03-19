@@ -10,11 +10,12 @@ use reqwest::Client;
 #[async_trait::async_trait]
 pub trait InnertubeProvider {
     /// Generate visitor data from YouTube's Innertube API
-    async fn generate_visitor_data(&self) -> Result<String>;
+    async fn generate_visitor_data(&self, client: &Client) -> Result<String>;
 
     /// Get challenge data from Innertube /att/get endpoint
     async fn get_challenge(
         &self,
+        client: &Client,
         context: &crate::types::InnertubeContext,
     ) -> crate::Result<crate::types::ChallengeData>;
 }
@@ -48,7 +49,7 @@ impl InnertubeProvider for InnertubeClient {
     /// Generate visitor data
     ///
     /// Corresponds to TypeScript: `generateVisitorData` method (L230-241)
-    async fn generate_visitor_data(&self) -> Result<String> {
+    async fn generate_visitor_data(&self, client: &Client) -> Result<String> {
         use serde_json::json;
 
         let request_body = json!({
@@ -63,8 +64,7 @@ impl InnertubeProvider for InnertubeClient {
             "browseId": "FEwhat_to_watch"
         });
 
-        let response = self
-            .client
+        let response = client
             .post(format!("{}/browse", self.base_url))
             .header("Content-Type", "application/json")
             .header(
@@ -120,6 +120,7 @@ impl InnertubeProvider for InnertubeClient {
     /// Corresponds to TypeScript: POST to /youtubei/v1/att/get in getDescrambledChallenge method
     async fn get_challenge(
         &self,
+        client: &Client,
         context: &crate::types::InnertubeContext,
     ) -> crate::Result<crate::types::ChallengeData> {
         use serde_json::json;
@@ -131,8 +132,7 @@ impl InnertubeProvider for InnertubeClient {
             "engagementType": "ENGAGEMENT_TYPE_UNBOUND"
         });
 
-        let response = self
-            .client
+        let response = client
             .post(format!("{}/att/get?prettyPrint=false", self.base_url))
             .header("Content-Type", "application/json")
             .header(
@@ -271,11 +271,11 @@ mod tests {
             .await;
 
         let client = Client::new();
-        let mut innertube = InnertubeClient::new(client);
+        let mut innertube = InnertubeClient::new(client.clone());
         innertube.base_url = mock_server.uri() + "/youtubei/v1";
 
         // Act
-        let result = innertube.generate_visitor_data().await;
+        let result = innertube.generate_visitor_data(&client).await;
 
         // Assert
         assert!(result.is_ok());
@@ -288,11 +288,11 @@ mod tests {
     async fn test_generate_visitor_data_network_error() {
         // Arrange
         let client = Client::new();
-        let mut innertube = InnertubeClient::new(client);
+        let mut innertube = InnertubeClient::new(client.clone());
         innertube.base_url = "http://invalid-url-that-does-not-exist".to_string();
 
         // Act
-        let result = innertube.generate_visitor_data().await;
+        let result = innertube.generate_visitor_data(&client).await;
 
         // Assert
         assert!(result.is_err());
@@ -317,11 +317,11 @@ mod tests {
             .await;
 
         let client = Client::new();
-        let mut innertube = InnertubeClient::new(client);
+        let mut innertube = InnertubeClient::new(client.clone());
         innertube.base_url = mock_server.uri() + "/youtubei/v1";
 
         // Act
-        let result = innertube.generate_visitor_data().await;
+        let result = innertube.generate_visitor_data(&client).await;
 
         // Assert
         assert!(result.is_err());
@@ -343,11 +343,11 @@ mod tests {
             .await;
 
         let client = Client::new();
-        let mut innertube = InnertubeClient::new(client);
+        let mut innertube = InnertubeClient::new(client.clone());
         innertube.base_url = mock_server.uri() + "/youtubei/v1";
 
         // Act
-        let result = innertube.generate_visitor_data().await;
+        let result = innertube.generate_visitor_data(&client).await;
 
         // Assert
         assert!(result.is_err());
